@@ -280,23 +280,43 @@ class JarvisBrain(
             put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-        val req = Request.Builder()
-            .url(url)
-            .header("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
-            .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                val msg = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrDefault("HTTP ${resp.code}")
-                return@withContext JarvisPlanResult(
-                    "Sorry sir, my online brain refused the request. ${msg.take(90)}",
-                    true, false, "", emptyList()
-                )
+        // Try newest models first; fall back if a model is retired (404), over quota (429) or busy (503).
+        val models = listOf("gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash")
+        var lastError = "unknown error"
+        var raw: String? = null
+        for (model in models) {
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                .header("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
+                .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val result = httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    body
+                } else {
+                    lastError = runCatching { JSONObject(body).getJSONObject("error").getString("message") }
+                        .getOrDefault("HTTP ${resp.code}")
+                    if (resp.code == 401 || resp.code == 403 || (resp.code == 400 && lastError.contains("API key", true))) {
+                        // Key problem: other models will not help.
+                        return@withContext JarvisPlanResult(
+                            "Sorry sir, my online brain refused the request. ${lastError.take(90)}",
+                            true, false, "", emptyList()
+                        )
+                    }
+                    null
+                }
             }
-            val text = JSONObject(raw)
+            if (result != null) { raw = result; break }
+        }
+        if (raw == null) {
+            return@withContext JarvisPlanResult(
+                "Sorry sir, my online brain refused the request. ${lastError.take(90)}",
+                true, false, "", emptyList()
+            )
+        }
+        run {
+            val text = JSONObject(raw!!)
                 .getJSONArray("candidates")
                 .getJSONObject(0)
                 .getJSONObject("content")
