@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">JARVIS</string>
+    <string name="accessibility_service_description">Allows JARVIS to read buttons and text fields on screen so it can open any app, tap controls, type text, and complete multi-step voice tasks for you.</string>
+</resources>

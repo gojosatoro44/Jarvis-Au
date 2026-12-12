@@ -1,0 +1,45 @@
+name: Build Jarvis APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Download offline speech models
+        run: |
+          A=app/src/main/assets
+          mkdir -p $A && cd $A
+          wget -q https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip
+          unzip -q vosk-model-small-en-in-0.4.zip && mv vosk-model-small-en-in-0.4 model-en-in
+          cat /proc/sys/kernel/random/uuid > model-en-in/uuid
+          wget -q https://alphacephei.com/vosk/models/vosk-model-small-hi-0.22.zip
+          unzip -q vosk-model-small-hi-0.22.zip && mv vosk-model-small-hi-0.22 model-hi
+          cat /proc/sys/kernel/random/uuid > model-hi/uuid
+          rm -f *.zip
+
+      - name: Add Gemini key (optional)
+        run: echo "GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}" > local.properties
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JarvisAssistant-APK
+          path: app/build/outputs/apk/debug/*.apk
