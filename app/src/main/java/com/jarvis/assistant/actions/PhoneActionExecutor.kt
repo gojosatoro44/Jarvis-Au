@@ -39,21 +39,83 @@ class PhoneActionExecutor(private val context: Context) {
         }.distinctBy { it.packageName }.sortedBy { it.label }
     }
 
-    fun openAnyAppByName(requestedName: String): Boolean {
-        val query = requestedName.trim().lowercase()
+    /** Label of the app opened by the last successful openAnyAppByName call. */
+    var lastOpenedLabel: String = ""
+
+    private fun norm(s: String): String =
+        s.lowercase().filter { !it.isWhitespace() && it !in ".,!?-_'\"()" }
+
+    // Common spoken names (English, Hinglish, Hindi script) -> text found in app labels
+    private val aliasMap: Map<String, String> = mapOf(
+        "yt" to "youtube", "utube" to "youtube", "youtub" to "youtube", "यूट्यूब" to "youtube", "यूटयूब" to "youtube",
+        "insta" to "instagram", "इंस्टाग्राम" to "instagram", "इन्स्टाग्राम" to "instagram",
+        "whatsap" to "whatsapp", "whatsup" to "whatsapp", "व्हाट्सएप" to "whatsapp", "व्हाट्सऐप" to "whatsapp",
+        "वॉट्सएप" to "whatsapp", "वाट्सएप" to "whatsapp", "वाट्सऐप" to "whatsapp",
+        "fb" to "facebook", "फेसबुक" to "facebook", "फ़ेसबुक" to "facebook",
+        "क्रोम" to "chrome", "गूगल" to "google", "गूगलक्रोम" to "chrome", "browser" to "chrome", "ब्राउज़र" to "chrome",
+        "कैमरा" to "camera", "गैलरी" to "gallery", "फोटो" to "photos", "फोटोज" to "photos",
+        "सेटिंग" to "settings", "सेटिंग्स" to "settings", "setting" to "settings",
+        "कैलकुलेटर" to "calculator", "calc" to "calculator", "घड़ी" to "clock", "अलार्म" to "clock",
+        "मैप" to "maps", "मैप्स" to "maps", "map" to "maps", "gmail" to "gmail", "जीमेल" to "gmail",
+        "प्लेस्टोर" to "playstore", "playstore" to "play store", "प्ले स्टोर" to "play store",
+        "gpay" to "googlepay", "जीपे" to "googlepay", "phonepe" to "phonepe", "फोनपे" to "phonepe", "paytm" to "paytm", "पेटीएम" to "paytm",
+        "टेलीग्राम" to "telegram", "स्नैपचैट" to "snapchat", "स्पॉटिफाई" to "spotify", "नेटफ्लिक्स" to "netflix",
+        "ट्विटर" to "twitter", "एक्स" to "x", "फोन" to "phone", "डायलर" to "phone", "मैसेज" to "messages", "संदेश" to "messages"
+    )
+
+    private fun levenshtein(a: String, b: String): Int {
+        val dp = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = dp[0]
+            dp[0] = i
+            for (j in 1..b.length) {
+                val tmp = dp[j]
+                dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + if (a[i - 1] == b[j - 1]) 0 else 1)
+                prev = tmp
+            }
+        }
+        return dp[b.length]
+    }
+
+    /** Finds the installed app that best matches a spoken or typed name. fuzzy=false is strict. */
+    fun resolveApp(requestedName: String, fuzzy: Boolean = true): InstalledApp? {
+        var q = norm(requestedName)
+        if (q.isEmpty()) return null
+        q = norm(aliasMap[q] ?: q)
         val apps = listInstalledApps()
 
-        val bestMatch = apps.firstOrNull { it.label.lowercase() == query }
-            ?: apps.firstOrNull { it.label.lowercase().contains(query) }
-            ?: apps.firstOrNull { query.contains(it.label.lowercase()) }
-            ?: return false
+        apps.firstOrNull { norm(it.label) == q }?.let { return it }
 
-        val launchIntent = context.packageManager.getLaunchIntentForPackage(bestMatch.packageName)
+        if (q.length >= 3) {
+            apps.filter { val l = norm(it.label); l.contains(q) }
+                .minByOrNull { it.label.length }?.let { return it }
+            apps.filter { val l = norm(it.label); l.length >= 3 && q.contains(l) }
+                .maxByOrNull { it.label.length }?.let { return it }
+        }
+
+        if (!fuzzy || q.length < 3) return null
+        val maxDist = maxOf(1, q.length / 4)
+        return apps
+            .map { it to levenshtein(q, norm(it.label)) }
+            .filter { it.second <= maxDist }
+            .minByOrNull { it.second }
+            ?.first
+    }
+
+    fun openAnyAppByName(requestedName: String, fuzzy: Boolean = true): Boolean {
+        val app = resolveApp(requestedName, fuzzy) ?: return false
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
             ?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
             ?: return false
-
-        context.startActivity(launchIntent)
-        return true
+        return try {
+            // The accessibility service context can start apps even when JARVIS is in the background
+            val launcher: Context = JarvisAccessibilityService.instance ?: context
+            launcher.startActivity(launchIntent)
+            lastOpenedLabel = app.label
+            true
+        } catch (e: Exception) {
+            false
+        }
     }
 
     fun resolveContactNumber(nameOrNumber: String): String {

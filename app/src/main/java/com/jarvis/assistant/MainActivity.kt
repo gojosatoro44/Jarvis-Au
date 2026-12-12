@@ -10,6 +10,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.Settings
+import android.speech.RecognizerIntent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,6 +64,30 @@ class MainActivity : ComponentActivity() {
         bindService(Intent(this, JarvisVoiceService::class.java), connection, Context.BIND_AUTO_CREATE)
     }
 
+    private var onSpeechText: ((String) -> Unit)? = null
+
+    private val speechLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val heard = result.data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+        if (!heard.isNullOrBlank()) onSpeechText?.invoke(heard)
+    }
+
+    private fun startGoogleSpeech(hindi: Boolean) {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (hindi) "hi-IN" else "en-IN")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to JARVIS")
+        }
+        try {
+            speechLauncher.launch(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Google voice input is not available on this phone", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         executor = PhoneActionExecutor(this)
@@ -92,20 +118,27 @@ class MainActivity : ComponentActivity() {
         var pendingPlan by remember { mutableStateOf<JarvisPlanResult?>(null) }
         val accessibilityReady = JarvisAccessibilityService.instance != null
 
-        LaunchedEffect(voiceService) {
-            voiceService?.onCommandRecognized = { spoken ->
-                scope.launch {
-                    logs = listOf("You: $spoken") + logs
-                    val plan = brain.processCommand(spoken)
-                    logs = listOf("JARVIS: ${plan.spokenReply}") + logs
-                    voiceService?.speak(plan.spokenReply, hindiMode)
-                    if (plan.requiresConfirmation) {
-                        pendingPlan = plan
-                    } else if (plan.steps.isNotEmpty()) {
-                        brain.executeSteps(plan.steps)
-                    }
+        val submit: (String) -> Unit = { cmd ->
+            scope.launch {
+                logs = listOf("You: $cmd") + logs
+                val plan = brain.processCommand(cmd)
+                logs = listOf("JARVIS: ${plan.spokenReply}") + logs
+                voiceService?.speak(plan.spokenReply, hindiMode)
+                if (plan.requiresConfirmation) {
+                    pendingPlan = plan
+                } else if (plan.steps.isNotEmpty()) {
+                    brain.executeSteps(plan.steps)
                 }
             }
+        }
+        onSpeechText = submit
+
+        var wakeRequired by remember { mutableStateOf(false) }
+        val heardFlow = voiceService?.transcriptFlow
+        val heardText by (heardFlow ?: remember { kotlinx.coroutines.flow.MutableStateFlow("") }).collectAsState()
+
+        LaunchedEffect(voiceService) {
+            voiceService?.onCommandRecognized = { spoken -> submit(spoken) }
         }
 
         Column(
@@ -150,10 +183,37 @@ class MainActivity : ComponentActivity() {
             }
 
             Box(
-                modifier = Modifier.fillMaxWidth().height(180.dp),
+                modifier = Modifier.fillMaxWidth().height(100.dp),
                 contentAlignment = Alignment.Center
             ) {
                 ArcReactorCore()
+            }
+
+            Button(
+                onClick = { startGoogleSpeech(hindiMode) },
+                modifier = Modifier.fillMaxWidth().height(52.dp)
+            ) { Text("\uD83C\uDFA4  Tap & Speak (accurate, needs internet)", fontSize = 14.sp) }
+
+            if (heardText.isNotBlank()) {
+                Text("Heard: $heardText", color = Color(0xFF64748B), fontSize = 12.sp, maxLines = 1)
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val info = voiceService?.cycleVoice(hindiMode) ?: "Voice not ready"
+                        Toast.makeText(this@MainActivity, info, Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Change voice", fontSize = 12.sp) }
+
+                OutlinedButton(
+                    onClick = {
+                        wakeRequired = !wakeRequired
+                        voiceService?.wakeWordRequired = wakeRequired
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text(if (wakeRequired) "Wake: say Jarvis" else "Wake: always on", fontSize = 12.sp) }
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -171,6 +231,15 @@ class MainActivity : ComponentActivity() {
                     },
                     modifier = Modifier.weight(1f)
                 ) { Text("Keep Awake", fontSize = 12.sp) }
+
+                OutlinedButton(
+                    onClick = {
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Over apps", fontSize = 12.sp) }
             }
 
             LazyColumn(
@@ -202,17 +271,7 @@ class MainActivity : ComponentActivity() {
                     val cmd = commandInput.trim()
                     if (cmd.isNotEmpty()) {
                         commandInput = ""
-                        scope.launch {
-                            logs = listOf("You: $cmd") + logs
-                            val plan = brain.processCommand(cmd)
-                            logs = listOf("JARVIS: ${plan.spokenReply}") + logs
-                            voiceService?.speak(plan.spokenReply, hindiMode)
-                            if (plan.requiresConfirmation) {
-                                pendingPlan = plan
-                            } else if (plan.steps.isNotEmpty()) {
-                                brain.executeSteps(plan.steps)
-                            }
-                        }
+                        submit(cmd)
                     }
                 }) {
                     Text("Send")
@@ -248,7 +307,7 @@ class MainActivity : ComponentActivity() {
             animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing)),
             label = "angle"
         )
-        Canvas(modifier = Modifier.size(156.dp)) {
+        Canvas(modifier = Modifier.size(96.dp)) {
             val center = Offset(size.width / 2f, size.height / 2f)
             drawCircle(
                 color = Color(0xFF0EA5E9),
