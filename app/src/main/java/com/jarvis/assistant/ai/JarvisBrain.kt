@@ -36,7 +36,11 @@ class JarvisBrain(
     private val context: Context,
     private val executor: PhoneActionExecutor
 ) {
-    private val httpClient = OkHttpClient()
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(40, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
 
     private fun hasInternet(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -236,7 +240,14 @@ class JarvisBrain(
             )
         }
 
-        return askCloudPlanner(cmd)
+        return try {
+            askCloudPlanner(cmd)
+        } catch (e: Throwable) {
+            JarvisPlanResult(
+                "Sorry sir, I could not reach my online brain right now. I can still open apps and answer basic questions.",
+                true, false, "", emptyList()
+            )
+        }
     }
 
     private suspend fun askCloudPlanner(command: String): JarvisPlanResult = withContext(Dispatchers.IO) {
@@ -269,14 +280,22 @@ class JarvisBrain(
             put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${BuildConfig.GEMINI_API_KEY}"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
         val req = Request.Builder()
             .url(url)
+            .header("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
             .post(requestJson.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val msg = runCatching { JSONObject(raw).getJSONObject("error").getString("message") }.getOrDefault("HTTP ${resp.code}")
+                return@withContext JarvisPlanResult(
+                    "Sorry sir, my online brain refused the request. ${msg.take(90)}",
+                    true, false, "", emptyList()
+                )
+            }
             val text = JSONObject(raw)
                 .getJSONArray("candidates")
                 .getJSONObject(0)

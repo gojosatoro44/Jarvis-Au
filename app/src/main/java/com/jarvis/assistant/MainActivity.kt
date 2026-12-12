@@ -10,7 +10,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.Settings
-import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,17 +34,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jarvis.assistant.accessibility.JarvisAccessibilityService
-import com.jarvis.assistant.actions.PhoneActionExecutor
-import com.jarvis.assistant.ai.JarvisBrain
 import com.jarvis.assistant.ai.JarvisPlanResult
 import com.jarvis.assistant.voice.JarvisVoiceService
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
     private var voiceService by mutableStateOf<JarvisVoiceService?>(null)
-    private lateinit var executor: PhoneActionExecutor
-    private lateinit var brain: JarvisBrain
+    private var serviceBound = false
+
+    private val emptyLogs = MutableStateFlow(listOf("Starting JARVIS..."))
+    private val emptyBool = MutableStateFlow(false)
+    private val emptyText = MutableStateFlow("")
+    private val emptyStatus = MutableStateFlow("Starting...")
+    private val emptyPending = MutableStateFlow<JarvisPlanResult?>(null)
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -59,39 +61,28 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        if (results[Manifest.permission.RECORD_AUDIO] != true) return@registerForActivityResult
-        startForegroundService(Intent(this, JarvisVoiceService::class.java))
-        bindService(Intent(this, JarvisVoiceService::class.java), connection, Context.BIND_AUTO_CREATE)
-    }
-
-    private var onSpeechText: ((String) -> Unit)? = null
-
-    private val speechLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val heard = result.data
-            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            ?.firstOrNull()
-        if (!heard.isNullOrBlank()) onSpeechText?.invoke(heard)
-    }
-
-    private fun startGoogleSpeech(hindi: Boolean) {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (hindi) "hi-IN" else "en-IN")
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to JARVIS")
+        if (results[Manifest.permission.RECORD_AUDIO] != true) {
+            Toast.makeText(this, "JARVIS needs the microphone permission to listen", Toast.LENGTH_LONG).show()
+            return@registerForActivityResult
         }
+        startJarvisService()
+    }
+
+    private fun startJarvisService() {
         try {
-            speechLauncher.launch(intent)
+            startForegroundService(Intent(this, JarvisVoiceService::class.java))
+            if (!serviceBound) {
+                serviceBound = bindService(
+                    Intent(this, JarvisVoiceService::class.java), connection, Context.BIND_AUTO_CREATE
+                )
+            }
         } catch (e: Exception) {
-            Toast.makeText(this, "Google voice input is not available on this phone", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Could not start JARVIS: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        executor = PhoneActionExecutor(this)
-        brain = JarvisBrain(this, executor)
 
         val requiredPermissions = mutableListOf(
             Manifest.permission.RECORD_AUDIO,
@@ -109,44 +100,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        if (serviceBound) {
+            runCatching { unbindService(connection) }
+            serviceBound = false
+        }
+        super.onDestroy()
+    }
+
     @Composable
     private fun JarvisHudScreen() {
-        val scope = rememberCoroutineScope()
+        val svc = voiceService
+        val logs by (svc?.logsFlow ?: emptyLogs).collectAsState()
+        val online by (svc?.onlineFlow ?: emptyBool).collectAsState()
+        val hindi by (svc?.hindiFlow ?: emptyBool).collectAsState()
+        val heard by (svc?.transcriptFlow ?: emptyText).collectAsState()
+        val status by (svc?.statusFlow ?: emptyStatus).collectAsState()
+        val pending by (svc?.pendingFlow ?: emptyPending).collectAsState()
+
         var commandInput by remember { mutableStateOf("") }
-        var hindiMode by remember { mutableStateOf(false) }
-        var logs by remember { mutableStateOf(listOf("JARVIS Core initialized. Say 'Jarvis' or type a command.")) }
-        var pendingPlan by remember { mutableStateOf<JarvisPlanResult?>(null) }
-        val accessibilityReady = JarvisAccessibilityService.instance != null
-
-        val submit: (String) -> Unit = { cmd ->
-            scope.launch {
-                logs = listOf("You: $cmd") + logs
-                val plan = brain.processCommand(cmd)
-                logs = listOf("JARVIS: ${plan.spokenReply}") + logs
-                voiceService?.speak(plan.spokenReply, hindiMode)
-                if (plan.requiresConfirmation) {
-                    pendingPlan = plan
-                } else if (plan.steps.isNotEmpty()) {
-                    brain.executeSteps(plan.steps)
-                }
-            }
-        }
-        onSpeechText = submit
-
         var wakeRequired by remember { mutableStateOf(false) }
-        val heardFlow = voiceService?.transcriptFlow
-        val heardText by (heardFlow ?: remember { kotlinx.coroutines.flow.MutableStateFlow("") }).collectAsState()
-
-        LaunchedEffect(voiceService) {
-            voiceService?.onCommandRecognized = { spoken -> submit(spoken) }
+        var crashText by remember {
+            mutableStateOf(
+                getSharedPreferences("jarvis_crash", MODE_PRIVATE).getString("last", null)
+            )
         }
+        val accessibilityReady = JarvisAccessibilityService.instance != null
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color(0xFF070B12))
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -154,11 +140,24 @@ class MainActivity : ComponentActivity() {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("JARVIS", color = Color(0xFF38BDF8), fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                TextButton(onClick = {
-                    hindiMode = !hindiMode
-                    voiceService?.switchLanguageModel(hindiMode)
-                }) {
-                    Text(if (hindiMode) "Voice: Hindi" else "Voice: English", color = Color(0xFFE2E8F0))
+                TextButton(onClick = { svc?.setHindi(!hindi) }) {
+                    Text(if (hindi) "Language: Hindi" else "Language: English", color = Color(0xFFE2E8F0))
+                }
+            }
+
+            crashText?.let { report ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF3B1218)),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("JARVIS closed unexpectedly last time. Details:", color = Color(0xFFFCA5A5), fontSize = 12.sp)
+                        Text(report.take(500), color = Color(0xFFFECACA), fontSize = 10.sp)
+                        TextButton(onClick = {
+                            getSharedPreferences("jarvis_crash", MODE_PRIVATE).edit().clear().apply()
+                            crashText = null
+                        }) { Text("Dismiss") }
+                    }
                 }
             }
 
@@ -183,25 +182,43 @@ class MainActivity : ComponentActivity() {
             }
 
             Box(
-                modifier = Modifier.fillMaxWidth().height(100.dp),
+                modifier = Modifier.fillMaxWidth().height(90.dp),
                 contentAlignment = Alignment.Center
             ) {
                 ArcReactorCore()
             }
 
+            // One tap: go online and keep listening in the background
             Button(
-                onClick = { startGoogleSpeech(hindiMode) },
-                modifier = Modifier.fillMaxWidth().height(52.dp)
-            ) { Text("\uD83C\uDFA4  Tap & Speak (accurate, needs internet)", fontSize = 14.sp) }
+                onClick = {
+                    val s = voiceService
+                    if (s == null) {
+                        Toast.makeText(this@MainActivity, "JARVIS is still starting...", Toast.LENGTH_SHORT).show()
+                    } else {
+                        s.setOnlineMode(!online)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (online) Color(0xFF16A34A) else Color(0xFF6D4FA8)
+                )
+            ) {
+                Text(
+                    if (online) "ONLINE LISTENING: ON  (tap to stop)" else "TAP TO START ONLINE LISTENING",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
 
-            if (heardText.isNotBlank()) {
-                Text("Heard: $heardText", color = Color(0xFF64748B), fontSize = 12.sp, maxLines = 1)
+            Text(status, color = Color(0xFF94A3B8), fontSize = 12.sp, maxLines = 2)
+            if (heard.isNotBlank()) {
+                Text("Heard: $heard", color = Color(0xFF64748B), fontSize = 12.sp, maxLines = 1)
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = {
-                        val info = voiceService?.cycleVoice(hindiMode) ?: "Voice not ready"
+                        val info = voiceService?.cycleVoice(hindi) ?: "Voice not ready"
                         Toast.makeText(this@MainActivity, info, Toast.LENGTH_SHORT).show()
                     },
                     modifier = Modifier.weight(1f)
@@ -271,7 +288,7 @@ class MainActivity : ComponentActivity() {
                     val cmd = commandInput.trim()
                     if (cmd.isNotEmpty()) {
                         commandInput = ""
-                        submit(cmd)
+                        voiceService?.handleCommand(cmd)
                     }
                 }) {
                     Text("Send")
@@ -279,20 +296,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        pendingPlan?.let { plan ->
+        pending?.let { plan ->
             AlertDialog(
-                onDismissRequest = { pendingPlan = null },
+                onDismissRequest = { voiceService?.confirmPending(false) },
                 title = { Text("Confirm Action") },
                 text = { Text(plan.confirmationPrompt.ifBlank { plan.spokenReply }) },
                 confirmButton = {
-                    Button(onClick = {
-                        val approved = plan
-                        pendingPlan = null
-                        scope.launch { brain.executeSteps(approved.steps) }
-                    }) { Text("Confirm") }
+                    Button(onClick = { voiceService?.confirmPending(true) }) { Text("Confirm") }
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingPlan = null }) { Text("Cancel") }
+                    TextButton(onClick = { voiceService?.confirmPending(false) }) { Text("Cancel") }
                 }
             )
         }
@@ -307,7 +320,7 @@ class MainActivity : ComponentActivity() {
             animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing)),
             label = "angle"
         )
-        Canvas(modifier = Modifier.size(96.dp)) {
+        Canvas(modifier = Modifier.size(84.dp)) {
             val center = Offset(size.width / 2f, size.height / 2f)
             drawCircle(
                 color = Color(0xFF0EA5E9),
